@@ -36,6 +36,8 @@ private const val RELAY_PROTOCOL_VERSION = 2
 private const val DEFAULT_PORT = 25566
 private const val DEFAULT_CONFIG_PATH = "relay-config.json"
 private const val CONNECT_TIMEOUT_MS = 15_000L
+private const val SERVER_PING_INTERVAL_MS = 5_000L
+private const val SERVER_TIMEOUT_MS = 20_000L
 private const val BUFFER_SIZE = 16 * 1024
 
 private val json = Json {
@@ -196,6 +198,7 @@ private class RelayServer(
         val id = firstMessage.long("server_id") ?: nextServerId.getAndIncrement()
         val server = RegisteredServer(
             id = id,
+            socket = socket,
             writer = writer,
             remoteAddress = socket.remoteSocketAddress.toString(),
             connectedAt = now(),
@@ -203,11 +206,14 @@ private class RelayServer(
 
         servers.put(id, server)?.close()
         applyServerUpdate(server, firstMessage)
+        startServerHeartbeat(server)
 
         writer.write(
             jsonObject(
                 "action" to "server_registered",
                 "server_id" to id,
+                "name" to server.name,
+                "server_info" to server.info,
                 "relay_protocol_version" to RELAY_PROTOCOL_VERSION,
             ),
         )
@@ -218,11 +224,22 @@ private class RelayServer(
             while (running.get() == 1) {
                 val line = input.readUtf8Line() ?: break
                 val message = json.parseToJsonElement(line).jsonObject
+                server.lastSeenAt = now()
                 when (message.string("action")) {
                     "update_server", "name" -> {
                         applyServerUpdate(server, message)
-                        writer.write(jsonObject("action" to "server_updated", "server_id" to id))
+                        writer.write(
+                            jsonObject(
+                                "action" to "server_updated",
+                                "server_id" to id,
+                                "name" to server.name,
+                                "server_info" to server.info,
+                            ),
+                        )
                         broadcastServerUpdated(server)
+                    }
+                    "pong" -> {
+                        writer.write(jsonObject("action" to "pong_ack", "server_id" to id))
                     }
                     "remove_server" -> {
                         writer.write(jsonObject("action" to "server_removed", "server_id" to id))
@@ -233,17 +250,41 @@ private class RelayServer(
                 }
             }
         } finally {
-            if (servers.remove(id, server)) {
-                broadcastServerRemoved(id)
+            removeServer(server, "control_closed")
+        }
+    }
+
+    private fun startServerHeartbeat(server: RegisteredServer) {
+        thread(name = "relay-heartbeat-${server.id}", isDaemon = true) {
+            while (running.get() == 1 && servers[server.id] === server) {
+                Thread.sleep(SERVER_PING_INTERVAL_MS)
+                if (servers[server.id] !== server) {
+                    return@thread
+                }
+                val idleMs = now() - server.lastSeenAt
+                if (idleMs > SERVER_TIMEOUT_MS) {
+                    removeServer(server, "heartbeat_timeout_${idleMs}ms")
+                    return@thread
+                }
+                val sent = server.writer.write(
+                    jsonObject(
+                        "action" to "ping",
+                        "server_id" to server.id,
+                    ),
+                )
+                if (!sent) {
+                    removeServer(server, "heartbeat_write_failed")
+                    return@thread
+                }
             }
-            server.close()
-            log("server removed id=$id")
         }
     }
 
     private fun applyServerUpdate(server: RegisteredServer, message: JsonObject) {
         val info = message["server_info"]?.jsonObjectOrNull() ?: JsonObject(emptyMap())
-        server.name = message.string("name") ?: info.string("name") ?: server.name
+        val requestedName = message.string("name") ?: info.string("name") ?: server.requestedName ?: server.name
+        server.requestedName = sanitizeName(requestedName, server.id)
+        server.name = uniqueServerName(server.requestedName, server.id)
         server.serverVersion = message.string("server_version") ?: info.string("server_version") ?: server.serverVersion
         server.serverVersionCode = message.long("server_version_code")
             ?: info.long("server_version_code")
@@ -253,6 +294,31 @@ private class RelayServer(
             ?: server.serverProtocolVersion
         server.info = normalizedServerInfo(server, info)
         server.updatedAt = now()
+        server.lastSeenAt = server.updatedAt
+    }
+
+    private fun sanitizeName(name: String?, serverId: Long): String {
+        val sanitized = name?.trim()
+        return if (sanitized.isNullOrEmpty()) "Server $serverId" else sanitized
+    }
+
+    private fun uniqueServerName(requestedName: String, serverId: Long): String {
+        val usedNames = servers.values
+            .filter { it.id != serverId }
+            .map { it.name }
+            .toHashSet()
+        if (!usedNames.contains(requestedName)) {
+            return requestedName
+        }
+
+        var suffix = 1
+        while (true) {
+            val candidate = "${requestedName}_$suffix"
+            if (!usedNames.contains(candidate)) {
+                return candidate
+            }
+            suffix += 1
+        }
     }
 
     private fun normalizedServerInfo(server: RegisteredServer, info: JsonObject): JsonObject = buildJsonObject {
@@ -269,10 +335,7 @@ private class RelayServer(
             writer.write(error("missing_server_id", "server_id is required"))
         } else {
             val removed = servers.remove(id)
-            removed?.close()
-            if (removed != null) {
-                broadcastServerRemoved(id)
-            }
+            removed?.let { removeServer(it, "remove_requested", alreadyRemoved = true) }
             writer.write(jsonObject("action" to "server_removed", "server_id" to id, "removed" to (removed != null)))
         }
         socket.closeQuietly()
@@ -323,8 +386,7 @@ private class RelayServer(
             )
         ) {
             pendingConnections.remove(connectId)?.close("server_control_closed")
-            servers.remove(server.id, server)
-            broadcastServerRemoved(server.id)
+            removeServer(server, "server_control_closed")
             return
         }
 
@@ -415,6 +477,16 @@ private class RelayServer(
         broadcast(jsonObject("action" to "server_removed", "server_id" to serverId))
     }
 
+    private fun removeServer(server: RegisteredServer, reason: String, alreadyRemoved: Boolean = false) {
+        val removed = alreadyRemoved || servers.remove(server.id, server)
+        if (!removed) {
+            return
+        }
+        server.close()
+        broadcastServerRemoved(server.id)
+        log("server removed id=${server.id} name=${server.name} reason=$reason")
+    }
+
     private fun broadcast(payload: JsonObject) {
         watchers.removeIf { !it.write(payload) }
     }
@@ -422,22 +494,26 @@ private class RelayServer(
 
 private class RegisteredServer(
     val id: Long,
+    private val socket: Socket,
     val writer: ClientWriter,
     val remoteAddress: String,
     val connectedAt: Long,
 ) {
+    @Volatile var requestedName: String = "Server $id"
     @Volatile var name: String = "Server $id"
     @Volatile var serverVersion: String? = null
     @Volatile var serverVersionCode: Long? = null
     @Volatile var serverProtocolVersion: Long? = null
     @Volatile var info: JsonObject = jsonObject("name" to name)
     @Volatile var updatedAt: Long = connectedAt
+    @Volatile var lastSeenAt: Long = connectedAt
 
     fun toJson(): JsonObject = buildJsonObject {
         put("id", id)
         put("name", name)
         put("server_info", info)
         put("updated_at", updatedAt)
+        put("last_seen_at", lastSeenAt)
         put("connected_at", connectedAt)
         put("relay_protocol_version", RELAY_PROTOCOL_VERSION)
         serverVersion?.let { put("server_version", it) }
@@ -447,6 +523,7 @@ private class RegisteredServer(
 
     fun close() {
         writer.closeQuietly()
+        socket.closeQuietly()
     }
 }
 

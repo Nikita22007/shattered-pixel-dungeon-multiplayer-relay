@@ -30,8 +30,26 @@ Register or update a server:
 The relay replies:
 
 ```json
-{"action":"server_registered","server_id":1,"relay_protocol_version":2}
+{"action":"server_registered","server_id":1,"name":"Dungeon","relay_protocol_version":2}
 ```
+
+If another server already uses the same name, the relay appends a numeric suffix
+such as `_1` and returns the effective name in registration/update responses and
+server lists.
+
+The relay periodically sends a heartbeat packet:
+
+```json
+{"action":"ping","server_id":1}
+```
+
+The server must answer on the same control socket:
+
+```json
+{"action":"pong","server_id":1}
+```
+
+Servers that stop sending updates/pongs are removed from the list.
 
 When a client wants to join, the relay sends the server control socket:
 
